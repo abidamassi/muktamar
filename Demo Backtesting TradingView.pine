@@ -1,0 +1,178 @@
+//@version=5
+// ============================================================
+//  DEMO SCREENER STRATEGY
+//  Port of the Python 30m Binance screener into a TradingView strategy.
+//
+//  LONG   : MA20 > MA50 > MA100, ADX > 20, StochRSI %K < 40, Close > EMA100
+//  SHORT  : MA20 < MA50 < MA100, ADX > 20, StochRSI %K > 60, Close < EMA100
+//  TP/SL  : 2x ATR(14) Wilder, symmetric
+//
+//  No repainting: every input is a confirmed value on the signal bar,
+//  no request.security, no lookahead. Entries fill on the next bar open.
+// ============================================================
+
+strategy(
+     title                   = "Demo Screener Strategy",
+     shorttitle              = "DemoScreener",
+     overlay                 = true,
+     initial_capital         = 10000,
+     currency                = currency.USD,
+     default_qty_type        = strategy.percent_of_equity,
+     default_qty_value       = 100,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.05,
+     slippage                = 3,
+     pyramiding              = 0,
+     calc_on_every_tick      = false,
+     process_orders_on_close = false)
+
+// ============================================================
+// 1. INPUTS
+// ============================================================
+grpTrend = "Trend Filters"
+maFastLen = input.int(20,  "MA Fast",  minval = 1, group = grpTrend)
+maMidLen  = input.int(50,  "MA Mid",   minval = 1, group = grpTrend)
+maSlowLen = input.int(100, "MA Slow",  minval = 1, group = grpTrend)
+emaLen    = input.int(100, "EMA Filter", minval = 1, group = grpTrend)
+useEma    = input.bool(true, "Use EMA filter", group = grpTrend,
+     tooltip = "Turn this off to test whether the EMA filter adds anything on top of the MA stack.")
+
+grpAdx = "ADX"
+adxLen    = input.int(14, "DI Length",     minval = 1, group = grpAdx)
+adxSmooth = input.int(14, "ADX Smoothing", minval = 1, group = grpAdx)
+adxThr    = input.float(20.0, "ADX Threshold", minval = 0, group = grpAdx)
+
+grpSrsi = "Stochastic RSI"
+rsiLen    = input.int(14, "RSI Length",   minval = 1, group = grpSrsi)
+stochLen  = input.int(14, "Stoch Length", minval = 1, group = grpSrsi)
+smoothK   = input.int(3,  "%K Smoothing", minval = 1, group = grpSrsi)
+srsiLong  = input.float(40.0, "Long: %K below", minval = 0, maxval = 100, group = grpSrsi)
+srsiShort = input.float(60.0, "Short: %K above", minval = 0, maxval = 100, group = grpSrsi)
+
+grpRisk = "Exits and Sizing"
+atrLen    = input.int(14, "ATR Length", minval = 1, group = grpRisk)
+tpMult    = input.float(2.0, "TP x ATR", minval = 0.1, step = 0.1, group = grpRisk)
+slMult    = input.float(2.0, "SL x ATR", minval = 0.1, step = 0.1, group = grpRisk)
+useRisk   = input.bool(true, "Fixed fractional sizing", group = grpRisk,
+     tooltip = "Size each position so the ATR stop equals a fixed percentage of equity. Off = percent of equity from strategy settings.")
+riskPct   = input.float(1.0, "Risk per trade (% equity)", minval = 0.05, step = 0.05, group = grpRisk)
+maxLev    = input.float(1.0, "Max notional multiple of equity", minval = 0.1, step = 0.1, group = grpRisk,
+     tooltip = "Caps position size so risk sizing cannot silently create leverage.")
+
+grpSide = "Sides"
+allowLong  = input.bool(true, "Allow Long",  group = grpSide)
+allowShort = input.bool(true, "Allow Short", group = grpSide)
+
+grpDate = "Backtest Window"
+startTime = input.time(timestamp("01 Jan 2021 00:00 +0000"), "Start", group = grpDate)
+endTime   = input.time(timestamp("01 Jan 2030 00:00 +0000"), "End",   group = grpDate,
+     tooltip = "Use this to split in-sample and out-of-sample. Fit on one window, verify on the other.")
+
+// ============================================================
+// 2. INDICATORS
+// ============================================================
+maFast = ta.sma(close, maFastLen)
+maMid  = ta.sma(close, maMidLen)
+maSlow = ta.sma(close, maSlowLen)
+emaTr  = ta.ema(close, emaLen)
+
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxSmooth)
+
+rsiSrc = ta.rsi(close, rsiLen)
+srsiK  = ta.sma(ta.stoch(rsiSrc, rsiSrc, rsiSrc, stochLen), smoothK)
+
+atrVal = ta.atr(atrLen)
+
+// ============================================================
+// 3. CONDITIONS
+// ============================================================
+maUp   = maFast > maMid and maMid > maSlow
+maDown = maFast < maMid and maMid < maSlow
+
+adxOk  = adxVal > adxThr
+
+emaUp   = not useEma or close > emaTr
+emaDown = not useEma or close < emaTr
+
+srsiLongOk  = srsiK < srsiLong
+srsiShortOk = srsiK > srsiShort
+
+dataReady = not na(maSlow) and not na(emaTr) and not na(adxVal) and not na(srsiK) and not na(atrVal) and atrVal > 0
+inWindow  = time >= startTime and time <= endTime
+
+longSignal  = allowLong  and maUp   and adxOk and srsiLongOk  and emaUp   and dataReady
+shortSignal = allowShort and maDown and adxOk and srsiShortOk and emaDown and dataReady
+
+// ============================================================
+// 4. POSITION SIZING
+// ============================================================
+// Stop distance in price terms, measured on the signal bar.
+stopDist = slMult * atrVal
+tpDist   = tpMult * atrVal
+
+// Fixed fractional: risk a constant fraction of equity per trade.
+qtyRisk    = stopDist > 0 ? (strategy.equity * riskPct / 100.0) / stopDist : na
+qtyCap     = close > 0 ? (strategy.equity * maxLev) / close : na
+qtyFinal   = useRisk ? math.min(qtyRisk, qtyCap) : na
+
+// ============================================================
+// 5. ORDERS
+// ============================================================
+flat = strategy.position_size == 0
+
+if longSignal and flat and inWindow
+    strategy.entry("Long", strategy.long, qty = qtyFinal)
+    strategy.exit("Long Exit", from_entry = "Long",
+         stop  = close - stopDist,
+         limit = close + tpDist)
+
+if shortSignal and flat and inWindow
+    strategy.entry("Short", strategy.short, qty = qtyFinal)
+    strategy.exit("Short Exit", from_entry = "Short",
+         stop  = close + stopDist,
+         limit = close - tpDist)
+
+// Flatten when leaving the backtest window so open trades do not distort the window stats.
+if not inWindow and strategy.position_size != 0
+    strategy.close_all(comment = "Out of window")
+
+// ============================================================
+// 6. PLOTS
+// ============================================================
+plot(maFast, "MA Fast", color = color.new(color.blue,   0), linewidth = 1)
+plot(maMid,  "MA Mid",  color = color.new(color.orange, 0), linewidth = 1)
+plot(maSlow, "MA Slow", color = color.new(color.red,    0), linewidth = 1)
+plot(useEma ? emaTr : na, "EMA Filter", color = color.new(color.gray, 0), linewidth = 2)
+
+plotshape(longSignal  and flat and inWindow, title = "Long Signal",
+     style = shape.triangleup,   location = location.belowbar,
+     color = color.new(color.green, 0), size = size.tiny)
+plotshape(shortSignal and flat and inWindow, title = "Short Signal",
+     style = shape.triangledown, location = location.abovebar,
+     color = color.new(color.red,   0), size = size.tiny)
+
+// ============================================================
+// 7. INFO PANEL
+// ============================================================
+var table info = table.new(position.top_right, 2, 6,
+     border_width = 1, frame_width = 1, frame_color = color.gray)
+
+if barstate.islast
+    table.cell(info, 0, 0, "ADX",       text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 0, str.tostring(adxVal, "#.0"), text_size = size.small)
+    table.cell(info, 0, 1, "StochRSI %K", text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 1, str.tostring(srsiK, "#.0"), text_size = size.small)
+    table.cell(info, 0, 2, "ATR",       text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 2, str.tostring(atrVal, "#.######"), text_size = size.small)
+    table.cell(info, 0, 3, "ATR %",     text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 3, str.tostring(close > 0 ? atrVal / close * 100 : na, "#.00") + "%", text_size = size.small)
+    table.cell(info, 0, 4, "MA Stack",  text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 4, maUp ? "Up" : maDown ? "Down" : "Mixed", text_size = size.small)
+    table.cell(info, 0, 5, "Disclaimer On", text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, 5, "", text_size = size.small)
+
+// ============================================================
+// 8. ALERTS
+// ============================================================
+alertcondition(longSignal,  title = "Long Signal",  message = "Demo Screener: Long condition met")
+alertcondition(shortSignal, title = "Short Signal", message = "Demo Screener: Short condition met")
